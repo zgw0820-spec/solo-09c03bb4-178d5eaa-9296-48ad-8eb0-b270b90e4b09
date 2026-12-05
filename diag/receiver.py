@@ -17,9 +17,15 @@ class DatagramProtocol(asyncio.DatagramProtocol):
     def __init__(self, track: str, hub: "ReceiverHub") -> None:
         self.track = track
         self.hub = hub
+        self.transport: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport
 
     def datagram_received(self, data: bytes, addr) -> None:
-        self.hub.ingest(self.track, data, addr)
+        # 在回调入口打时间戳，尽量贴近内核收包时刻，供探针 DLSR 测量。
+        recv_ns = time.monotonic_ns()
+        self.hub.ingest(self.track, data, addr, recv_ns=recv_ns, protocol=self)
 
     def error_received(self, exc: Exception) -> None:  # pragma: no cover - 环境相关
         log.warning("udp error on %s: %s", self.track, exc)
@@ -37,19 +43,23 @@ class ReceiverHub:
         self.transports: list[asyncio.BaseTransport] = []
         self.lock = asyncio.Lock()
         self.last_round_id: str | None = None
+        # 视频 RTCP 口上的独立 SSRC SR 探针由该应答器处理；None 时退回纯打板。
+        self.probe = None  # type: ignore[assignment]
         self.stats = {
             "rtp": {t: 0 for t in TRACKS},
             "sr": {t: 0 for t in TRACKS},
             "invalid": {t: 0 for t in TRACKS},
             "off_round": {t: 0 for t in TRACKS},
+            "probe_sr": 0,
         }
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         seen: dict[int, int] = {}
         for (track, channel), port in self.ports.items():
-            if port in seen:
+            if port in seen and port != 0:
                 # RTP/RTCP 同口：复用同一监听，按 PT/版本区分。
+                # port == 0 表示由内核分配临时端口，每条通道各自绑定。
                 self.bound_ports[(track, channel)] = seen[port]
                 continue
             transport, _ = await loop.create_datagram_endpoint(
@@ -68,10 +78,28 @@ class ReceiverHub:
             transport.close()
         self.transports.clear()
 
-    def ingest(self, track: str, data: bytes, addr) -> None:
+    def ingest(
+        self,
+        track: str,
+        data: bytes,
+        addr,
+        recv_ns: int | None = None,
+        protocol=None,
+    ) -> None:
         if not data:
             return
-        now = time.monotonic_ns()
+        now = recv_ns if recv_ns is not None else time.monotonic_ns()
+
+        # 探针 SR 走原视频 RTCP 口、用独立 SSRC：优先交给探针应答器，
+        # 不进入打板轮次的 SSRC 锁定/时间窗逻辑，保证两条测量互不干扰。
+        if track == "video" and self.probe is not None:
+            try:
+                if self.probe.handle_datagram(data, addr, now, protocol):
+                    self.stats["probe_sr"] += 1
+                    return
+            except Exception:
+                log.exception("probe 应答处理异常，回退打板流程")
+
         round_ = self.current
         if round_ is None or round_.finalized or round_.voided:
             self.stats["off_round"][track] += 1
@@ -112,7 +140,10 @@ class ReceiverHub:
         self.stats["invalid"][track] += 1
 
     def snapshot_stats(self) -> dict:
-        return {k: dict(v) for k, v in self.stats.items()}
+        out: dict = {}
+        for key, value in self.stats.items():
+            out[key] = dict(value) if isinstance(value, dict) else value
+        return out
 
 
 __all__ = ["ReceiverHub", "RTP_CLOCK"]

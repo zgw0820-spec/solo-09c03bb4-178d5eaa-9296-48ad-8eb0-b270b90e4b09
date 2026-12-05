@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,18 +16,28 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from .measurement import Round, new_round
+from .probe import PROBE_COUNT, PROBE_MAX_INFLIGHT
+from .probe_responder import ProbeResponder
 from .receiver import ReceiverHub
 
 log = logging.getLogger("diag.app")
 STATIC = Path(__file__).parent / "static"
 VALID_CODECS = {"opus", "aac", "pcmu"}
 MAX_TIMEOUT_MS = 10_000
+MAX_PROBE_DELAY_MS = 10_000
 
 
 class RoundRequest(BaseModel):
     wait_timeout_ms: int = Field(default=1100, ge=100, le=MAX_TIMEOUT_MS)
     trigger_sample: bool = True
     exclude_audio_ssrcs: list[str] = Field(default_factory=list)
+
+
+class ProbeStartRequest(BaseModel):
+    # 每个探针各自的回报时限，从该探针发出起算。
+    timeout_ms: int = Field(default=1000, ge=100, le=MAX_TIMEOUT_MS)
+    # 诊断端给“收到的第一个探针”额外增加的回报延迟（模拟诊断端处理/排队）。
+    first_delay_ms: int = Field(default=0, ge=0, le=MAX_PROBE_DELAY_MS)
 
 
 class CodecRequest(BaseModel):
@@ -49,11 +61,31 @@ class DiagService:
         self.finalize_task: asyncio.Task | None = None
         self.last_final: dict | None = None
         self._all_audio_ssrcs: list[int] = []
+        # 视频 RTCP 探针应答器：挂到 UDP hub 上，先于打板轮次分流探针 SR。
+        self.responder = ProbeResponder()
+        hub.probe = self.responder
+        self._probe_ssrcs: set[int] = set()
 
     async def close(self) -> None:
         if self.finalize_task is not None:
             self.finalize_task.cancel()
         await self.http.aclose()
+
+    def _new_probe_ssrc(self) -> int:
+        """生成与媒体轨道/历史探针不冲突的独立 SSRC。"""
+        used = set(self._probe_ssrcs)
+        for round_ in (self.hub.current,):
+            if round_ is not None:
+                used.update(s for s in round_.accepted_ssrc.values() if s is not None)
+        used.update([0xA0000001, 0xB0000001, self.responder.reporter_ssrc])
+        for _ in range(100):
+            ssrc = random.randrange(0x01000000, 0xF0000000)
+            if ssrc not in used:
+                self._probe_ssrcs.add(ssrc)
+                return ssrc
+        ssrc = random.getrandbits(32) | 0x01000000
+        self._probe_ssrcs.add(ssrc)
+        return ssrc
 
     # ---- 轮次 ---------------------------------------------------------
     def _start(self, wait_timeout_ms: int, exclude_audio: list[int] | None = None) -> Round:
@@ -153,6 +185,46 @@ class DiagService:
         snap["known_audio_ssrcs"] = [f"0x{s:08X}" for s in self._all_audio_ssrcs]
         return snap
 
+    # ---- 视频 RTCP 探针 ------------------------------------------------
+    async def start_probe(self, req: ProbeStartRequest) -> dict:
+        if not self.sample_url:
+            raise HTTPException(503, "未配置 SAMPLE_URL，无法控制样例端发起探针")
+        run_id = uuid.uuid4().hex[:12]
+        ssrc = self._new_probe_ssrc()
+        # 先注册应答会话再通知样例端：探针 SR 可能在 HTTP 响应返回前到达。
+        session = self.responder.register(run_id, ssrc, req.first_delay_ms)
+        ack = await self.call_sample(
+            "POST",
+            "/api/probe/run",
+            {
+                "run_id": run_id,
+                "ssrc": ssrc,
+                "count": PROBE_COUNT,
+                "max_inflight": PROBE_MAX_INFLIGHT,
+                "timeout_ms": req.timeout_ms,
+            },
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "ssrc": ssrc,
+            "ssrc_hex": f"0x{ssrc:08X}",
+            "params": {
+                "timeout_ms": req.timeout_ms,
+                "first_delay_ms": req.first_delay_ms,
+                "count": PROBE_COUNT,
+                "max_inflight": PROBE_MAX_INFLIGHT,
+            },
+            "sample": ack,
+            "responder": session.snapshot(),
+        }
+
+    async def probe_state(self) -> dict:
+        """样例端结算状态 + 诊断端应答器实测，合并给网页。"""
+        sample_state = await self.call_sample("GET", "/api/probe/state")
+        sample_state["responder"] = self.responder.snapshot()
+        return sample_state
+
 
 def _now_ns() -> int:
     import time
@@ -213,6 +285,14 @@ def build_app() -> FastAPI:
     @app.get("/api/sample")
     async def sample_state() -> dict:
         return await service.call_sample("GET", "/api/state")
+
+    @app.post("/api/probe/start")
+    async def start_probe(req: ProbeStartRequest) -> dict:
+        return await service.start_probe(req)
+
+    @app.get("/api/probe/state")
+    async def probe_state() -> dict:
+        return await service.probe_state()
 
     @app.get("/api/health")
     async def health() -> dict:

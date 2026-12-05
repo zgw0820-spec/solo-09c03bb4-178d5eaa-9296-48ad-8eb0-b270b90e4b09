@@ -36,5 +36,8 @@ services:
       VIDEO_RTCP_DELAY_MS: "80"
       AUDIO_SR_PERIOD_MS: "500"
       VIDEO_SR_PERIOD_MS: "500"
+      # 探针 SR 路径的模拟单向链路延迟：让网页上“扣除 DLSR 后的 RTT”
+      # 稳定显示约 15ms 链路耗时（默认 0 时为容器网络真实亚毫秒级 RTT）。
+      PROBE_LINK_DELAY_MS: "15"
     ports:
       - "8100:8100"

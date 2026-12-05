@@ -57,6 +57,15 @@
   .rec input { width:150px; }
   .log { max-height:180px; overflow:auto; font-size:12px; color:var(--dim); line-height:1.6; }
   .log div { border-bottom:1px solid #1d2732; padding:4px 0; }
+  .st { font-size:11px; padding:2px 8px; border-radius:5px; border:1px solid var(--line); white-space:nowrap; }
+  .st-pending { color:var(--accent); border-color:#25506b; background:#0e1d27; }
+  .st-replied { color:var(--ok); border-color:#235c46; background:#10231b; }
+  .st-timeout, .st-error { color:var(--bad); border-color:#5c2626; background:#231212; }
+  .probe-summary { display:flex; flex-wrap:wrap; gap:8px 16px; margin:10px 0 4px; font-size:13px; color:var(--dim); }
+  .probe-summary b { color:var(--fg); font-variant-numeric: tabular-nums; }
+  .net-rtt { color:var(--accent); font-weight:600; }
+  .dlsr-hot { color:var(--warn); font-weight:600; }
+  .probe-events { max-height:132px; overflow:auto; margin-top:8px; }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -118,11 +127,39 @@
   </div>
 
   <section class="panel" style="margin-top:16px">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px">
+      <h2 style="margin:0">视频 RTCP 探针 · SR→RR 往返拆分（链路 vs 诊断端）</h2>
+      <span id="probe-pill" class="pill s-idle"><i class="dot"></i><span id="probe-status-text">未发起</span></span>
+    </div>
+    <div class="bar" style="margin:0 0 12px; border:none; background:transparent; padding:0">
+      <label>每包回报时限 <input id="probe-timeout" type="number" min="100" max="10000" step="50" value="1000"> ms</label>
+      <label>首探针回报额外延迟 <input id="probe-first-delay" type="number" min="0" max="10000" step="50" value="0"> ms</label>
+      <button class="primary" id="btn-probe-start">发起 6 个 SR 探针</button>
+      <span class="sub">独立 SSRC 发往视频 RTCP 口 · 最多 3 个在途 · 时限从各探针发出起算</span>
+    </div>
+    <div class="probe-summary" id="probe-summary"></div>
+    <table>
+      <thead><tr>
+        <th>#</th><th>探针 SSRC / LSR</th><th>发出时间</th><th>状态</th>
+        <th>总往返 RTT</th><th>回报等待 DLSR</th><th>扣除等待后 RTT</th>
+      </tr></thead>
+      <tbody id="probe-rows">
+        <tr><td colspan="7" class="sub">尚未发起探针试测。发起后逐行出数，后发先回也立即结算。</td></tr>
+      </tbody>
+    </table>
+    <div class="sub" style="margin-top:10px">
+      净 RTT = 样例端单调钟测得的总往返 − RR 报告块 DLSR（诊断端收 SR 到发 RR 的等待）；
+      超过各自时限未匹配即记超时，迟到/重复回报只计数、不改写已结算结果。
+    </div>
+    <div class="log probe-events" id="probe-events"></div>
+  </section>
+
+  <section class="panel" style="margin-top:16px">
     <h2>样例端参数（SAMPLE_URL 暴露时才可见）</h2>
     <div class="sub" id="sample-line">未配置样例端</div>
     <div id="sample-tracks" style="margin-top:10px"></div>
   </section>
-</section>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -239,8 +276,113 @@ $("btn-codec").addEventListener("click", async () => {
   } catch (e) { $("note").textContent = "切换失败：" + e.message; }
 });
 
+// ---- 视频 RTCP 探针试测 -------------------------------------------------
+const PROBE_STATUS_TEXT = { idle: "未发起", running: "探针进行中", finished: "本轮已结算" };
+
+function fmtClock(ms) {
+  if (ms === null || ms === undefined) return "—";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
+function probeStatusTag(status) {
+  const map = {
+    pending: ["在途", "st-pending"],
+    replied: ["已回报", "st-replied"],
+    timeout: ["超时", "st-timeout"],
+    error: ["失败", "st-error"],
+  };
+  const [txt, cls] = map[status] || [status, "st-pending"];
+  return `<span class="st ${cls}">${txt}</span>`;
+}
+
+function renderProbe(state) {
+  const pill = $("probe-pill");
+  const st = state.status || "idle";
+  pill.className = "pill s-" + (st === "running" ? "collecting" : st === "finished"
+    ? ((state.counts && state.counts.timeout > 0) ? "undetermined" : "measured") : "idle");
+  $("probe-status-text").textContent = PROBE_STATUS_TEXT[st] || st;
+
+  const c = state.counts || {};
+  const resp = state.responder || {};
+  const cur = resp.current || {};
+  $("probe-summary").innerHTML = [
+    `轮次 <span class="mono">${state.run_id || "—"}</span>`,
+    `在途 <b>${c.pending ?? 0}</b>`,
+    `已回报 <b style="color:var(--ok)">${c.replied ?? 0}</b>/${c.total ?? 6}`,
+    `超时 <b style="color:var(--bad)">${c.timeout ?? 0}</b>`,
+    `迟到回报 <b style="color:var(--warn)">${c.late ?? 0}</b>`,
+    `重复回报 <b>${c.duplicate ?? 0}</b>`,
+    `未匹配 <b>${c.unmatched ?? 0}</b>`,
+    `诊断端 RR 已发 <b>${resp.total_rr_sent ?? (cur.replied || 0)}</b>`,
+    cur.first_delay_ms ? `首探针额外延迟 <b>${cur.first_delay_ms} ms</b>` : "",
+  ].filter(Boolean).map(s => `<span>${s}</span>`).join("");
+
+  const records = state.records || [];
+  if (!records.length) {
+    $("probe-rows").innerHTML =
+      `<tr><td colspan="7" class="sub">尚未发起探针试测。发起后逐行出数，后发先回也立即结算。</td></tr>`;
+  } else {
+    $("probe-rows").innerHTML = records.map(r => {
+      const extra = [];
+      if (r.late_replies) extra.push(`<div class="issues">迟到 ×${r.late_replies}（不改写）</div>`);
+      if (r.duplicate_replies) extra.push(`<div class="sub">重复 ×${r.duplicate_replies}（不改写）</div>`);
+      if (r.error) extra.push(`<div class="issues">${r.error}</div>`);
+      const dlsrCls = r.dlsr_ms !== null && r.dlsr_ms >= 50 ? "dlsr-hot" : "";
+      return `<tr>
+        <td>${r.index}</td>
+        <td class="mono">${r.ssrc_hex}<br><span class="sub">LSR ${r.lsr_hex || "—"}</span></td>
+        <td class="mono">${fmtClock(r.send_wall_ms)}<br><span class="sub">T+${fmt(r.send_offset_ms)} ms</span></td>
+        <td>${probeStatusTag(r.status)}${extra.join("")}</td>
+        <td class="mono">${fmt(r.rtt_total_ms)}${r.rtt_total_ms !== null ? " ms" : ""}</td>
+        <td class="mono ${dlsrCls}">${fmt(r.dlsr_ms, 3)}${r.dlsr_ms !== null ? " ms" : ""}</td>
+        <td class="mono net-rtt">${fmt(r.net_rtt_ms, 3)}${r.net_rtt_ms !== null ? " ms" : ""}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  const events = (state.events || []).slice(-12).reverse();
+  $("probe-events").innerHTML = events.length
+    ? events.map(e => `<div><span class="mono">+${e.t_offset_ms}ms</span> ${e.message}</div>`).join("")
+    : "";
+}
+
+async function pollProbe() {
+  try {
+    const state = await api("/api/probe/state");
+    renderProbe(state);
+  } catch (e) {
+    $("probe-summary").innerHTML = `<span class="issues">探针状态获取失败：${e.message}</span>`;
+  }
+}
+
+$("btn-probe-start").addEventListener("click", async () => {
+  const timeout_ms = parseInt($("probe-timeout").value, 10) || 1000;
+  const first_delay_ms = parseInt($("probe-first-delay").value, 10) || 0;
+  const btn = $("btn-probe-start");
+  btn.disabled = true;
+  try {
+    await api("/api/probe/start", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ timeout_ms, first_delay_ms }),
+    });
+    await pollProbe();
+    // 发起后短间隔快刷，做到回报到达即出数。
+    for (let i = 0; i < 6; i++) { await new Promise(r => setTimeout(r, 250)); await pollProbe(); }
+  } catch (e) {
+    $("probe-summary").innerHTML = `<span class="issues">探针发起失败：${e.message}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 poll();
+pollProbe();
 setInterval(poll, 500);
+setInterval(pollProbe, 300);
 </script>
 </body>
 </html>

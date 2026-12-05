@@ -20,6 +20,12 @@ NTP_UNIX_OFFSET_TICKS = NTP_UNIX_OFFSET_SEC << 32
 RTP_CLOCK = {"audio": 48000, "video": 90000}
 TRACKS = ("audio", "video")
 
+# RTCP 载荷类型（RFC 3550）
+RTCP_PT_SR = 200
+RTCP_PT_RR = 201
+# LSR/DLSR 的计时单位：1/65536 秒（RFC 3550 §6.4.1）
+RTCP_TIMESTAMP_UNITS_PER_SEC = 65536
+
 
 @dataclass(frozen=True)
 class RtpPacket:
@@ -39,6 +45,20 @@ class SenderReport:
     rtp_ts: int
     packet_count: int
     octet_count: int
+
+
+@dataclass(frozen=True)
+class ReceiverReportBlock:
+    """RTCP RR 中的一个接收报告块（RFC 3550 §6.4.1，块长 24 字节）。"""
+
+    reporter_ssrc: int  # RR 头部的报告者 SSRC
+    source_ssrc: int  # 被报告的源 SSRC（探针 SSRC）
+    fraction_lost: int
+    cumulative_lost: int
+    extended_highest_seq: int
+    jitter: int
+    lsr: int  # 所引用 SR 的 NTP 中间 32 位，单位 1/65536 s
+    dlr: int  # 从收到该 SR 到发出本 RR 的延迟，单位 1/65536 s
 
 
 def rtp_delta(newer: int, older: int) -> int:
@@ -182,6 +202,103 @@ def make_rtcp_sr(
         packet_count & MASK32,
         octet_count & MASK32,
     )
+
+
+def lsr_from_ntp(ntp_ticks: int) -> int:
+    """SR 的 64 位 NTP 时间戳 -> LSR（中间 32 位，单位 1/65536 秒）。
+
+    两端必须用同一换算：探针发送方据此记录期望 LSR，诊断端原样回引，
+    样例端再按 (SSRC, LSR) 匹配探针。
+    """
+    return (ntp_ticks >> 16) & MASK32
+
+
+def dlr_from_elapsed_ns(elapsed_ns: int) -> int:
+    """从收 SR 到发 RR 的 monotonic 纳秒间隔 -> DLSR 字段（1/65536 秒）。"""
+    value = int(round(elapsed_ns * RTCP_TIMESTAMP_UNITS_PER_SEC / 1_000_000_000))
+    return value & MASK32
+
+
+def dlr_to_ms(dlr: int) -> float:
+    """DLSR 字段 -> 毫秒。"""
+    return (dlr & MASK32) * 1000.0 / RTCP_TIMESTAMP_UNITS_PER_SEC
+
+
+def make_rtcp_rr(
+    reporter_ssrc: int,
+    source_ssrc: int,
+    lsr: int,
+    dlr: int,
+    *,
+    fraction_lost: int = 0,
+    cumulative_lost: int = 0,
+    extended_highest_seq: int = 0,
+    jitter: int = 0,
+) -> bytes:
+    """生成带单个接收报告块（RC=1）的 RTCP RR，共 32 字节。
+
+    布局：4 字节头（V=2/P=0/RC=1, PT=201, length=7）+ 报告者 SSRC
+    + 24 字节报告块（源 SSRC、丢包字节、扩展序号、抖动、LSR、DLSR）。
+    """
+    # 报告块第 2 个 32 位字：高 8 位 fraction lost，低 24 位累计丢包。
+    loss_word = ((fraction_lost & 0xFF) << 24) | (cumulative_lost & 0xFFFFFF)
+    return struct.pack(
+        "!BBH" + "I" * 7,
+        0x81,  # V=2, P=0, RC=1
+        RTCP_PT_RR,
+        7,  # (1 头字 + 1 报告者 SSRC 字 + 6 报告块字) - 1
+        reporter_ssrc & MASK32,
+        source_ssrc & MASK32,
+        loss_word,
+        extended_highest_seq & MASK32,
+        jitter & MASK32,
+        lsr & MASK32,
+        dlr & MASK32,
+    )
+
+
+def parse_rtcp_receiver_reports(data: bytes) -> list[ReceiverReportBlock]:
+    """解析一个（可能复合的）RTCP 数据报，返回其中所有 RR 报告块。"""
+    blocks: list[ReceiverReportBlock] = []
+    offset = 0
+    total = len(data)
+    while offset + 4 <= total:
+        b0 = data[offset]
+        version = b0 >> 6
+        report_count = b0 & 0x1F
+        pt = data[offset + 1]
+        length_words = int.from_bytes(data[offset + 2 : offset + 4], "big")
+        packet_len = (length_words + 1) * 4
+        if version != 2 or packet_len < 4 or offset + packet_len > total:
+            break
+        if pt == RTCP_PT_RR and packet_len >= 8:
+            reporter_ssrc = int.from_bytes(data[offset + 4 : offset + 8], "big")
+            block_base = offset + 8
+            for i in range(report_count):
+                bo = block_base + i * 24
+                if bo + 24 > offset + packet_len:
+                    break
+                source_ssrc = int.from_bytes(data[bo : bo + 4], "big")
+                fraction_lost = data[bo + 4]
+                cumulative_lost = int.from_bytes(data[bo + 5 : bo + 8], "big")
+                extended_highest_seq = int.from_bytes(data[bo + 8 : bo + 12], "big")
+                jitter = int.from_bytes(data[bo + 12 : bo + 16], "big")
+                lsr = int.from_bytes(data[bo + 16 : bo + 20], "big")
+                dlr = int.from_bytes(data[bo + 20 : bo + 24], "big")
+                blocks.append(
+                    ReceiverReportBlock(
+                        reporter_ssrc=reporter_ssrc,
+                        source_ssrc=source_ssrc,
+                        fraction_lost=fraction_lost,
+                        cumulative_lost=cumulative_lost,
+                        extended_highest_seq=extended_highest_seq,
+                        jitter=jitter,
+                        lsr=lsr,
+                        dlr=dlr,
+                    )
+                )
+        offset += packet_len
+    return blocks
 
 
 def make_rtp(
