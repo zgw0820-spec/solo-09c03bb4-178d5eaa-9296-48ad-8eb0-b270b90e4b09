@@ -1,0 +1,40 @@
+services:
+  diag:
+    build: .
+    command: uvicorn diag.app:build_app --factory --host 0.0.0.0 --port 8200
+    environment:
+      SAMPLE_URL: http://sample:8100
+      DIAG_AUDIO_PORT: "5004"
+      DIAG_AUDIO_RTCP_PORT: "5005"
+      DIAG_VIDEO_PORT: "5006"
+      DIAG_VIDEO_RTCP_PORT: "5007"
+    ports:
+      - "8200:8200"
+      # 诊断端用宿主机端口收 UDP；容器内保持样例端默认目标端口。
+      - "5004:5004/udp"
+      - "5005:5005/udp"
+      - "5006:5006/udp"
+      - "5007:5007/udp"
+    depends_on:
+      - sample
+
+  sample:
+    build: .
+    command: uvicorn diag.sample_app:build_app --factory --host 0.0.0.0 --port 8100
+    environment:
+      DIAG_HOST: diag
+      AUDIO_RTP_PORT: "5004"
+      AUDIO_RTCP_PORT: "5005"
+      VIDEO_RTP_PORT: "5006"
+      VIDEO_RTCP_PORT: "5007"
+      # 默认演示：音频比视频早 60ms 发出，视频链路再比音频晚 40ms。
+      AUDIO_SEND_SKEW_MS: "60"
+      VIDEO_SEND_SKEW_MS: "0"
+      AUDIO_LINK_DELAY_MS: "40"
+      VIDEO_LINK_DELAY_MS: "80"
+      AUDIO_RTCP_DELAY_MS: "40"
+      VIDEO_RTCP_DELAY_MS: "80"
+      AUDIO_SR_PERIOD_MS: "500"
+      VIDEO_SR_PERIOD_MS: "500"
+    ports:
+      - "8100:8100"

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>样例媒体端</title>
+<style>
+  body { background:#11161c; color:#d7e1ea; font-family:system-ui,sans-serif; max-width:760px; margin:30px auto; padding:0 16px; }
+  h1 { font-size:20px; } .sub { color:#8fa1b3; font-size:13px; line-height:1.6; }
+  .panel { background:#171e26; border:1px solid #2a3542; border-radius:10px; padding:14px 16px; margin:14px 0; }
+  label { font-size:13px; color:#aab9c8; display:inline-flex; gap:8px; align-items:center; margin:4px 14px 4px 0; }
+  input { width:80px; background:#0d1218; color:#d7e1ea; border:1px solid #2a3542; border-radius:6px; padding:4px 6px; }
+  button { background:#22303d; color:#d7e1ea; border:1px solid #33465a; border-radius:7px; padding:7px 14px; cursor:pointer; }
+  button:hover { border-color:#5cc8ff; }
+  .mono { font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+</style>
+</head>
+<body>
+<h1>样例媒体端</h1>
+<p class="sub">独立设置两路 RTP 标记包链路延迟与 RTCP SR 延迟；发出时差由 <code>send_skew_ms</code> 模拟。供诊断页发起打板与切源重测。</p>
+
+<div class="panel">
+  <button id="trigger">立即发一轮打板</button>
+  <span class="sub" id="msg"></span>
+</div>
+
+<div class="panel">
+  <h3 style="margin:0 0 8px;font-size:14px">音频延迟</h3>
+  <label>发出时差 <input id="a-skew" type="number" value="0"></label>
+  <label>链路延迟 <input id="a-link" type="number" value="40"></label>
+  <label>SR 延迟 <input id="a-rtcp" type="number" value="40"></label>
+  <button data-apply="audio">应用</button>
+</div>
+
+<div class="panel">
+  <h3 style="margin:0 0 8px;font-size:14px">视频延迟</h3>
+  <label>发出时差 <input id="v-skew" type="number" value="60"></label>
+  <label>链路延迟 <input id="v-link" type="number" value="80"></label>
+  <label>SR 延迟 <input id="v-rtcp" type="number" value="80"></label>
+  <button data-apply="video">应用</button>
+</div>
+
+<div class="panel">
+  <h3 style="margin:0 0 8px;font-size:14px">音频编码器</h3>
+  <label>编码器
+    <select id="codec"><option>opus</option><option>aac</option><option>pcmu</option></select>
+  </label>
+  <label><input id="ghost" type="checkbox" checked style="width:auto"> 旧源迟到两轮</label>
+  <button id="switch">切换</button>
+</div>
+
+<div class="panel"><div id="state" class="mono"></div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const json = (o) => ({ method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(o) });
+
+async function refresh() {
+  const s = await (await fetch("/api/state")).json();
+  const lines = Object.entries(s.tracks).map(([t, v]) =>
+    `${t}: SSRC ${v.ssrc_hex} · ${v.codec} · 发出时差 ${v.send_skew_ms}ms · 链路 ${v.link_delay_ms}ms · SR ${v.rtcp_delay_ms}ms`);
+  $("state").innerHTML = lines.join("<br>") +
+    (s.ghost_ssrcs.audio.length ? `<br><span style="color:#ff6b6b">旧源迟到中：${s.ghost_ssrcs.audio.join(", ")}</span>` : "");
+}
+
+$("trigger").addEventListener("click", async () => {
+  const r = await (await fetch("/api/trigger", { method: "POST" })).json();
+  $("msg").textContent = r.started ? "已发送" : r.reason;
+});
+
+for (const btn of document.querySelectorAll("[data-apply]")) {
+  btn.addEventListener("click", async () => {
+    const t = btn.dataset.apply, k = t[0];
+    await fetch(`/api/tracks/${t}/delays`, json({
+      send_skew_ms: parseFloat($(k + "-skew").value),
+      link_delay_ms: parseFloat($(k + "-link").value),
+      rtcp_delay_ms: parseFloat($(k + "-rtcp").value),
+    }));
+    refresh();
+  });
+}
+
+$("switch").addEventListener("click", async () => {
+  const r = await (await fetch("/api/switch-codec", json({
+    codec: $("codec").value, switch_ssrc: true, ghost_triggers: $("ghost").checked ? 2 : 0,
+  }))).json();
+  $("msg").textContent = r.ok ? `已切到 ${r.codec}，新 SSRC ${r.new_ssrc}` : r.reason;
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

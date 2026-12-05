@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>演播室打板诊断</title>
+<style>
+  :root { --bg:#0f141a; --panel:#171e26; --line:#2a3542; --fg:#d8e2ec; --dim:#8fa1b3;
+          --ok:#3ddc97; --warn:#ffbf47; --bad:#ff6b6b; --accent:#5cc8ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Noto Sans SC", system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 18px 40px; }
+  header { display:flex; align-items:baseline; gap:12px; margin-bottom:6px; }
+  h1 { font-size:22px; margin:0; letter-spacing:.5px; }
+  .sub { color:var(--dim); font-size:13px; }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--panel);
+         border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin:14px 0; }
+  .bar label { font-size:13px; color:var(--dim); display:flex; align-items:center; gap:6px; }
+  input[type=number] { width:92px; background:#0d1218; color:var(--fg); border:1px solid var(--line);
+                       border-radius:6px; padding:5px 7px; font-variant-numeric: tabular-nums; }
+  button { background:#22303d; color:var(--fg); border:1px solid #33465a; border-radius:7px;
+           padding:7px 14px; font-size:13px; cursor:pointer; transition:.15s; }
+  button:hover { background:#2b3d4e; border-color:var(--accent); }
+  button.primary { background:#154b66; border-color:#25789b; }
+  button.primary:hover { background:#1a6080; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:999px;
+          font-size:12px; border:1px solid var(--line); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--dim); }
+  .s-collecting .dot { background:var(--accent); animation:pulse 1s infinite; }
+  .s-measured .dot { background:var(--ok); }
+  .s-provisional .dot { background:var(--warn); }
+  .s-undetermined .dot { background:var(--bad); }
+  .s-voided .dot, .s-idle .dot { background:#68788a; }
+  @keyframes pulse { 50% { opacity:.35 } }
+  .grid { display:grid; grid-template-columns: 1.15fr .85fr; gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
+  .panel h2 { font-size:15px; margin:0 0 12px; color:#aebfd0; font-weight:600; }
+  .metric { display:flex; justify-content:space-between; align-items:baseline; padding:11px 0;
+            border-bottom:1px dashed #263140; }
+  .metric:last-child { border-bottom:none; }
+  .metric .k { color:var(--dim); font-size:13px; }
+  .metric .v { font-size:24px; font-variant-numeric: tabular-nums; font-weight:600; }
+  .metric .unit { font-size:12px; color:var(--dim); margin-left:3px; }
+  .metric .v.nd { color:#5f7184; font-size:18px; }
+  .note { font-size:13px; line-height:1.6; margin-top:10px; padding:10px 12px; border-radius:8px;
+          background:#121a22; border:1px solid var(--line); color:var(--dim); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid #222d39; vertical-align:top; }
+  th { color:var(--dim); font-weight:500; font-size:12px; }
+  .tag { font-size:11px; padding:2px 8px; border-radius:5px; border:1px solid var(--line); white-space:nowrap; }
+  .q-measured { color:var(--ok); border-color:#235c46; background:#10231b; }
+  .q-estimated { color:var(--warn); border-color:#5c4a1c; background:#231d10; }
+  .q-missing_report, .q-missing_marker { color:var(--bad); border-color:#5c2626; background:#231212; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size:12px; color:#a9bccd; }
+  .issues { color:var(--bad); font-size:12px; }
+  .rec { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--dim); }
+  .rec input { width:150px; }
+  .log { max-height:180px; overflow:auto; font-size:12px; color:var(--dim); line-height:1.6; }
+  .log div { border-bottom:1px solid #1d2732; padding:4px 0; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>演播室打板诊断</h1>
+    <span class="sub">比较音频与视频打板的发送时差与到达时差，定位偏差发生在发出时还是传输途中</span>
+  </header>
+
+  <div class="bar">
+    <label>等待时限 <input id="timeout" type="number" min="100" max="10000" step="50" value="1100"> ms</label>
+    <button class="primary" id="btn-round">发起打板测量</button>
+    <button id="btn-finalize">立即结算本轮</button>
+    <button id="btn-refresh">刷新状态</button>
+    <label>音频编码器
+      <select id="codec">
+        <option value="opus">Opus</option>
+        <option value="aac">AAC</option>
+        <option value="pcmu">PCMU</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="switch-ssrc" checked> 切源同时换 SSRC</label>
+    <button id="btn-codec">切换并重测</button>
+    <span class="rec">排除旧音频 SSRC <input id="exclude" class="mono" type="number" placeholder="留空自动"></span>
+  </div>
+
+  <div class="grid">
+    <section class="panel">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px">
+        <h2 style="margin:0">本轮测量</h2>
+        <span id="status-pill" class="pill s-idle"><i class="dot"></i><span id="status-text">未开始</span></span>
+      </div>
+      <div class="metric">
+        <span class="k">音频相对视频 · 发送时差</span>
+        <span><span class="v" id="send-diff">—</span><span class="unit">ms</span></span>
+      </div>
+      <div class="metric">
+        <span class="k">音频相对视频 · 到达时差</span>
+        <span><span class="v" id="arrival-diff">—</span><span class="unit">ms</span></span>
+      </div>
+      <div class="metric">
+        <span class="k">到达时差 − 发送时差 <span class="sub">（传输途中引入的偏差）</span></span>
+        <span><span class="v" id="offset" style="color:var(--accent)">—</span><span class="unit">ms</span></span>
+      </div>
+      <div class="note" id="note">尚未发起测量。时限内会补算缺失的报告。</div>
+      <div style="margin-top:12px" class="log" id="track-summary"></div>
+    </section>
+
+    <section class="panel">
+      <h2>各轨道详情</h2>
+      <table>
+        <thead><tr><th>轨道</th><th>SSRC / 标记 RTP</th><th>报告</th><th>质量</th></tr></thead>
+        <tbody id="tracks"></tbody>
+      </table>
+      <div style="margin-top:14px" class="sub">发送时刻由夹住标记 timestamp 的两份 SR 在 RTP 时间轴上换算，跨 32 位回绕同样成立。</div>
+      <div style="margin-top:10px" class="log" id="event-log"></div>
+    </section>
+  </div>
+
+  <section class="panel" style="margin-top:16px">
+    <h2>样例端参数（SAMPLE_URL 暴露时才可见）</h2>
+    <div class="sub" id="sample-line">未配置样例端</div>
+    <div id="sample-tracks" style="margin-top:10px"></div>
+  </section>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (v, digits = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(digits);
+const STATUS_TEXT = {
+  idle: "未开始", collecting: "收集中", measured: "已测出",
+  provisional: "暂估", undetermined: "测量未定", voided: "已作废",
+};
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(body || res.statusText);
+  }
+  return res.json();
+}
+
+function render(state) {
+  const pill = $("status-pill");
+  pill.className = "pill s-" + (state.status || "idle");
+  $("status-text").textContent = STATUS_TEXT[state.status] || state.status;
+
+  $("send-diff").textContent = fmt(state.send_diff_ms);
+  $("arrival-diff").textContent = fmt(state.arrival_diff_ms);
+  $("offset").textContent = fmt(state.offset_ms);
+  $("note").textContent = state.result_note || "尚未发起测量。";
+  const tracks = state.tracks || {};
+  const rows = Object.entries(tracks).map(([name, t]) => {
+    const label = name === "audio" ? "音频 48 kHz" : "视频 90 kHz";
+    const ssrc = t.ssrc_hex || "—";
+    const rtp = t.marker_rtp === null ? "—" : "0x" + (t.marker_rtp >>> 0).toString(16).toUpperCase().padStart(8, "0");
+    const qmap = { measured: ["实测", "q-measured"], estimated: ["暂估", "q-estimated"],
+                   missing_report: ["缺报告", "q-missing_report"], missing_marker: ["缺标记", "q-missing_marker"] };
+    const [qtxt, qcls] = qmap[t.quality] || [t.quality, ""];
+    const issues = (t.issues || []).length ? `<div class="issues">${t.issues.join(" / ")}</div>` : "";
+    return `<tr>
+      <td>${label}${issues}</td>
+      <td class="mono">${ssrc}<br>${rtp}</td>
+      <td class="mono">${t.reports_collected}<br><span class="sub">夹逼 ${t.bracketing_reports}</span></td>
+      <td><span class="tag ${qcls}">${qtxt}</span><br><span class="sub">${t.detail || ""}</span></td>
+    </tr>`;
+  }).join("");
+  $("tracks").innerHTML = rows || `<tr><td colspan="4" class="sub">暂无数据</td></tr>`;
+
+  const lines = [];
+  if (state.missing_tracks && state.missing_tracks.length) {
+    lines.push(`缺项轨道：${state.missing_tracks.map(t => t === "audio" ? "音频" : "视频").join("、")}`);
+  }
+  if (state.rejected_packets) {
+    const rejected = Object.entries(state.rejected_packets)
+      .filter(([, n]) => n > 0)
+      .map(([t, n]) => `${t === "audio" ? "音频" : "视频"} ${n} 个`);
+    if (rejected.length) lines.push(`按 SSRC 丢弃的迟到包：${rejected.join("，")}`);
+  }
+  if (state.hub_stats) {
+    const s = state.hub_stats;
+    lines.push(`收包统计 RTP 音频 ${s.rtp.audio} / 视频 ${s.rtp.video}，SR 音频 ${s.sr.audio} / 视频 ${s.sr.video}`);
+  }
+  $("track-summary").innerHTML = lines.map(l => `<div>${l}</div>`).join("");
+}
+
+async function poll() {
+  try {
+    const state = await api("/api/state");
+    render(state);
+    if (state.sample_url) {
+      $("sample-line").textContent = "样例端：" + state.sample_url;
+      try {
+        const sample = await api("/api/sample");
+        const rows = Object.entries(sample.tracks || {}).map(([name, t]) =>
+          `<div class="sub">${name}: SSRC ${t.ssrc_hex} · ${t.codec} · 发出时差 ${t.send_skew_ms}ms · 链路 ${t.link_delay_ms}ms · SR 延迟 ${t.rtcp_delay_ms}ms</div>`).join("");
+        $("sample-tracks").innerHTML = rows + (sample.ghost_ssrcs?.audio?.length ?
+          `<div class="issues">旧源仍在迟到：${sample.ghost_ssrcs.audio.join(", ")}</div>` : "");
+      } catch (e) {
+        $("sample-tracks").innerHTML = `<div class="issues">样例端不可达：${e.message}</div>`;
+      }
+    }
+  } catch (e) {
+    $("note").textContent = "状态获取失败：" + e.message;
+  }
+}
+
+$("btn-round").addEventListener("click", async () => {
+  const timeout = parseInt($("timeout").value, 10) || 1100;
+  const excludeRaw = $("exclude").value.trim();
+  const exclude_audio_ssrcs = excludeRaw ? [excludeRaw] : [];
+  try {
+    await api("/api/rounds", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ wait_timeout_ms: timeout, trigger_sample: true, exclude_audio_ssrcs }),
+    });
+    poll();
+  } catch (e) { $("note").textContent = "发起失败：" + e.message; }
+});
+
+$("btn-finalize").addEventListener("click", async () => {
+  try { await api("/api/rounds/current/finalize", { method: "POST" }); poll(); }
+  catch (e) { $("note").textContent = "结算失败：" + e.message; }
+});
+
+$("btn-refresh").addEventListener("click", poll);
+
+$("btn-codec").addEventListener("click", async () => {
+  const timeout = parseInt($("timeout").value, 10) || 1100;
+  try {
+    await api("/api/codec", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ codec: $("codec").value, switch_ssrc: $("switch-ssrc").checked,
+                             remeasure: true, wait_timeout_ms: timeout }),
+    });
+    $("event-log").innerHTML = `<div>已切到 ${$("codec").value}，并以新 SSRC 重做测量。</div>` + $("event-log").innerHTML;
+    poll();
+  } catch (e) { $("note").textContent = "切换失败：" + e.message; }
+});
+
+poll();
+setInterval(poll, 500);
+</script>
+</body>
+</html>
